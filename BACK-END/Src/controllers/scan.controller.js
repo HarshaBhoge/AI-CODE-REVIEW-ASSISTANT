@@ -4,7 +4,7 @@ const {
   generateGeminiReview,
 } = require("../services/geminiReview.service");
 
-const Project = require("../models/Project");
+const Project = require("../models/project");
 const Scan = require("../models/Scan");
 const ZipProjectFile = require("../models/ZipProjectFile");
 
@@ -853,6 +853,8 @@ const createZipCodeScan = async (
   request,
   response,
 ) => {
+  const zipScanStartedAt = Date.now();
+
   let scan = null;
   let storedArchive = null;
   let temporaryZipPath = null;
@@ -915,6 +917,8 @@ const createZipCodeScan = async (
         });
     }
 
+    const extractionStartedAt = Date.now();
+
     const archive =
       inspectZipArchive({
         filePath:
@@ -922,6 +926,10 @@ const createZipCodeScan = async (
         originalName:
           request.file.originalname,
       });
+
+    console.log(
+      `[ZIP TIMING] Extraction: ${((Date.now() - extractionStartedAt) / 1000).toFixed(2)} seconds | Files: ${archive.files.length}`,
+    );
 
     scan =
       await Scan.create({
@@ -940,6 +948,8 @@ const createZipCodeScan = async (
         startedAt: new Date(),
       });
 
+    const archiveUploadStartedAt = Date.now();
+
     storedArchive =
       await storeZipArchiveFromFile({
         filePath:
@@ -953,11 +963,17 @@ const createZipCodeScan = async (
           request.user._id,
       });
 
+    console.log(
+      `[ZIP TIMING] MongoDB archive upload: ${((Date.now() - archiveUploadStartedAt) / 1000).toFixed(2)} seconds`,
+    );
+
     const combinedIssues = [];
     const scannedFiles = [];
 
     let totalLines = 0;
     let totalSourceBytes = 0;
+
+    const localScanStartedAt = Date.now();
 
     for (
       const file of archive.files
@@ -1046,6 +1062,10 @@ const createZipCodeScan = async (
       });
     }
 
+    console.log(
+      `[ZIP TIMING] Local security analysis: ${((Date.now() - localScanStartedAt) / 1000).toFixed(2)} seconds | Files: ${scannedFiles.length}`,
+    );
+
     const issueCount =
       calculateIssueCount(
         combinedIssues,
@@ -1066,6 +1086,8 @@ const createZipCodeScan = async (
         geminiReviewMode,
       );
 
+    const geminiStartedAt = Date.now();
+
     const aiReviews =
       await generateGeminiReviewsForFiles({
         files:
@@ -1074,6 +1096,10 @@ const createZipCodeScan = async (
           geminiReviewMode,
         settings,
       });
+
+    console.log(
+      `[ZIP TIMING] Gemini AI reviews: ${((Date.now() - geminiStartedAt) / 1000).toFixed(2)} seconds | Reviewed files: ${aiReviews.length}`,
+    );
 
     let aiReview = null;
 
@@ -1214,7 +1240,15 @@ const createZipCodeScan = async (
     scan.completedAt =
       new Date();
 
+    const scanSaveStartedAt = Date.now();
+
     await scan.save();
+
+    console.log(
+      `[ZIP TIMING] MongoDB scan document save: ${((Date.now() - scanSaveStartedAt) / 1000).toFixed(2)} seconds`,
+    );
+
+    const zipFilesPersistStartedAt = Date.now();
 
     await ZipProjectFile.createForScan({
       scanId: scan._id,
@@ -1222,6 +1256,10 @@ const createZipCodeScan = async (
       ownerId: request.user._id,
       files: scannedFiles,
     });
+
+    console.log(
+      `[ZIP TIMING] ZIP file persistence: ${((Date.now() - zipFilesPersistStartedAt) / 1000).toFixed(2)} seconds | Files: ${scannedFiles.length}`,
+    );
 
     project.status =
       "completed";
@@ -1235,27 +1273,22 @@ const createZipCodeScan = async (
     project.lastScannedAt =
       new Date();
 
+    const projectSaveStartedAt = Date.now();
+
     await project.save();
 
-    if (temporaryZipPath) {
-      try {
-        await fs.promises.unlink(
-          temporaryZipPath,
-        );
-
-        temporaryZipPath = null;
-      } catch (cleanupError) {
-        console.error(
-          "Failed to delete temporary ZIP:",
-          cleanupError.message,
-        );
-      }
-    }
+    console.log(
+      `[ZIP TIMING] Project document save: ${((Date.now() - projectSaveStartedAt) / 1000).toFixed(2)} seconds`,
+    );
 
     const storedZipMetadata =
       scan.zipMetadata?.toObject
         ? scan.zipMetadata.toObject()
         : scan.zipMetadata;
+
+    console.log(
+      `[ZIP TIMING] TOTAL ZIP SCAN: ${((Date.now() - zipScanStartedAt) / 1000).toFixed(2)} seconds`,
+    );
 
     return response
       .status(201)
@@ -1302,24 +1335,6 @@ const createZipCodeScan = async (
       "ZIP SCAN CONTROLLER ERROR:",
       error,
     );
-
-    if (temporaryZipPath) {
-      try {
-        await fs.promises.unlink(
-          temporaryZipPath,
-        );
-      } catch (cleanupError) {
-        if (
-          cleanupError.code !==
-          "ENOENT"
-        ) {
-          console.error(
-            "Failed to delete temporary ZIP:",
-            cleanupError.message,
-          );
-        }
-      }
-    }
 
     if (scan) {
       scan.status =
@@ -1405,6 +1420,21 @@ const createZipCodeScan = async (
             : message ||
               "ZIP project analysis failed",
       });
+  } finally {
+    if (temporaryZipPath) {
+      try {
+        await fs.promises.unlink(
+          temporaryZipPath,
+        );
+      } catch (cleanupError) {
+        if (cleanupError.code !== "ENOENT") {
+          console.error(
+            "Failed to delete temporary ZIP:",
+            cleanupError.message,
+          );
+        }
+      }
+    }
   }
 };
 
@@ -2322,14 +2352,17 @@ const listProjectScans =
     }
 
     const scans =
-      await Scan.find({
-        project:
-          project._id,
-        owner:
-          request.user._id,
-      }).sort({
-        createdAt: -1,
-      });
+  await Scan.find({
+    project: project._id,
+    owner: request.user._id,
+  })
+    .select(
+      "_id fileName language status securityScore issueCount startedAt completedAt createdAt sourceType",
+    )
+    .sort({
+      createdAt: -1,
+    })
+    .lean();
 
     return response
       .status(200)

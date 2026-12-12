@@ -537,25 +537,85 @@ function scanCAndCpp(
     source,
   );
 
-  addMatches(
-    /\bcin\s*>>\s*[A-Za-z_][A-Za-z0-9_]*\b/gi,
-    maskedSource,
-    createRule({
-      ruleId: "cpp-unbounded-cin",
-      title: "Potentially unbounded C++ input",
-      description:
-        "Formatted extraction into a raw character array can overflow the destination when input length is not explicitly constrained.",
-      severity: "high",
-      recommendation:
-        "Prefer std::string with suitable validation or enforce an explicit input width before extracting into a character array.",
-      cwe: "CWE-120",
-      owasp: "A03:2021-Injection",
-      category: "Buffer Overflow",
-    }),
-    issues,
-    source,
-  );
+  const cinInputRegex =
+    /\bcin\s*>>\s*([A-Za-z_][A-Za-z0-9_]*(?:\s*>>\s*[A-Za-z_][A-Za-z0-9_]*)*)/gi;
 
+  const cinRule = createRule({
+    ruleId: "cpp-unbounded-cin",
+    title: "Potentially unbounded C++ input",
+    description:
+      "Formatted extraction into a fixed-size character array can overflow the destination when input length is not explicitly constrained.",
+    severity: "high",
+    recommendation:
+      "Prefer std::string or enforce an explicit input width before extracting into a fixed-size character array.",
+    cwe: "CWE-120",
+    owasp: "A03:2021-Injection",
+    category: "Buffer Overflow",
+  });
+
+  let cinMatch;
+
+  while ((cinMatch = cinInputRegex.exec(maskedSource)) !== null) {
+    const inputVariables = cinMatch[1].split(/\s*>>\s*/);
+
+    for (const [inputIndex, variableName] of inputVariables.entries()) {
+      const precedingCode = maskedSource.slice(0, cinMatch.index);
+
+      const declarationRegex = new RegExp(
+        `\\bchar\\s+${variableName}\\s*\\[\\s*([^\\]]+)\\s*\\]`,
+        "i",
+      );
+
+      const declarationMatch = declarationRegex.exec(precedingCode);
+
+      if (!declarationMatch) {
+        continue;
+      }
+
+      const bufferSize = Number(declarationMatch[1]);
+
+      if (inputIndex === 0) {
+        const widthMatches = [
+          ...precedingCode.matchAll(
+            /\bcin\s*\.\s*width\s*\(\s*(\d+)\s*\)/gi,
+          ),
+        ];
+
+        const lastWidthMatch = widthMatches.at(-1);
+        const previousExtractions = [
+          ...precedingCode.matchAll(/\bcin\s*>>/gi),
+        ];
+
+        const lastExtractionIndex =
+          previousExtractions.at(-1)?.index ?? -1;
+
+        if (
+          lastWidthMatch &&
+          lastWidthMatch.index > lastExtractionIndex
+        ) {
+          const inputWidth = Number(lastWidthMatch[1]);
+
+          if (inputWidth > 0 && inputWidth <= bufferSize) {
+            continue;
+          }
+        }
+      }
+
+      issues.push({
+        ruleId: cinRule.ruleId,
+        inputVariable: variableName,
+        title: `${cinRule.title} (${variableName})`,
+        description: `${cinRule.description} Affected variable: ${variableName}.`,
+        severity: cinRule.severity,
+        recommendation: cinRule.recommendation,
+        cwe: cinRule.cwe,
+        owasp: cinRule.owasp,
+        category: cinRule.category,
+        line: getLineNumber(source, cinMatch.index),
+        column: getColumnNumber(source, cinMatch.index),
+      });
+    }
+  }
   addMatches(
     /\bsystem\s*\(\s*(?!["'])[^)]*\)/gi,
     maskedSource,
@@ -741,6 +801,7 @@ function deduplicateIssues(issues) {
       issue.ruleId,
       issue.line,
       issue.column,
+      issue.inputVariable || "",
       issue.title,
     ].join("|");
 

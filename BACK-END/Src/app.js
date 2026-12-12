@@ -33,6 +33,8 @@ const rateLimit =
 const app =
   express();
 
+app.set("trust proxy", 1);
+
 app.use(
   (
     request,
@@ -62,9 +64,8 @@ app.use(
 );
 
 const allowedOrigins = [
-  process.env
-    .FRONTEND_URL,
-
+  process.env.FRONTEND_URL,
+  "http://localhost:5173",
   "http://localhost:4173",
 ].filter(Boolean);
 
@@ -76,9 +77,8 @@ app.use(
     ) {
       if (
         !origin ||
-        allowedOrigins.includes(
-          origin,
-        )
+        allowedOrigins.includes(origin) ||
+        /^https:\/\/codeguard-ai-frontend(?:-[a-z0-9]+-neural-ninjas17|-git-deployment-prep-neural-ninjas17)?\.vercel\.app$/i.test(origin)
       ) {
         return callback(
           null,
